@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
     std::atomic<int> frames_sent{0};
     Encoder::Output on_video = [&](const uint8_t* d, size_t n, bool key, int64_t ts) {
         if (!key) {  // some encoders don't tag keyframes; look for an IDR slice
-            for (size_t i = 0; i + 3 < n && i < 256; ++i)
+            for (size_t i = 0; i + 3 < n; ++i)
                 if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1F) == 5) { key = true; break; }
         }
         if (key) {

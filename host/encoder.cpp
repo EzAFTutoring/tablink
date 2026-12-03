@@ -150,6 +150,122 @@ bool Encoder::configure() {
     return true;
 }
 
+
+// ---------------------------------------------------------------- bitstream fix-ups
+// Hardware encoders differ: some use length-prefixed NAL units instead of start codes,
+// and some keep SPS/PPS only in the media type. Browsers and Android need Annex B with
+// SPS/PPS in front of every keyframe, so normalise here.
+
+static bool has_start_code(const uint8_t* p, size_t n) {
+    return (n >= 3 && p[0] == 0 && p[1] == 0 && p[2] == 1) ||
+           (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1);
+}
+
+// Converts 4-byte length-prefixed NAL units to Annex B. Returns false if it doesn't parse.
+static bool length_prefixed_to_annexb(const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
+    out.clear();
+    size_t i = 0;
+    while (i + 4 <= n) {
+        uint32_t len = (p[i] << 24) | (p[i + 1] << 16) | (p[i + 2] << 8) | p[i + 3];
+        i += 4;
+        if (len == 0 || i + len > n) return false;
+        out.insert(out.end(), {0, 0, 0, 1});
+        out.insert(out.end(), p + i, p + i + len);
+        i += len;
+    }
+    return i == n && !out.empty();
+}
+
+// Converts an avcC record (MP4 style SPS/PPS) to Annex B.
+static bool avcc_to_annexb(const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
+    out.clear();
+    if (n < 7 || p[0] != 1) return false;
+    size_t i = 5;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (i >= n) return false;
+        int count = pass == 0 ? (p[i] & 0x1F) : p[i];
+        ++i;
+        for (int k = 0; k < count; ++k) {
+            if (i + 2 > n) return false;
+            size_t len = (p[i] << 8) | p[i + 1];
+            i += 2;
+            if (i + len > n) return false;
+            out.insert(out.end(), {0, 0, 0, 1});
+            out.insert(out.end(), p + i, p + i + len);
+            i += len;
+        }
+    }
+    return !out.empty();
+}
+
+static void nal_types(const uint8_t* p, size_t n, bool& key, bool& sps) {
+    key = sps = false;
+    for (size_t i = 0; i + 3 < n; ++i) {
+        if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1) {
+            int t = p[i + 3] & 0x1F;
+            if (t == 5) key = true;
+            if (t == 7) sps = true;
+            i += 2;
+        }
+    }
+}
+
+void Encoder::load_sequence_header() {
+    IMFMediaType* t = nullptr;
+    if (FAILED(mft_->GetOutputCurrentType(0, &t))) return;
+    UINT8* blob = nullptr;
+    UINT32 size = 0;
+    if (SUCCEEDED(t->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER, &blob, &size)) && size > 0) {
+        if (has_start_code(blob, size)) seq_header_.assign(blob, blob + size);
+        else if (!avcc_to_annexb(blob, size, seq_header_)) seq_header_.clear();
+        CoTaskMemFree(blob);
+    }
+    t->Release();
+}
+
+void Encoder::emit(const uint8_t* p, size_t n, bool clean, int64_t ts) {
+    if (n == 0) return;  // some hardware encoders emit empty samples; nothing to send
+    const uint8_t* data = p;
+    size_t len = n;
+    if (!has_start_code(p, n)) {
+        if (length_prefixed_to_annexb(p, n, conv_)) {
+            data = conv_.data();
+            len = conv_.size();
+            if (debug_left_ > 0) logf("encoder: converting length-prefixed output to Annex B");
+        }
+    }
+    bool key = false, sps = false;
+    nal_types(data, len, key, sps);
+    key = key || clean;
+    if (sps) {
+        // Remember in-band SPS/PPS (everything before the first slice) for later keyframes.
+        for (size_t i = 0; i + 3 < len; ++i)
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && ((data[i + 3] & 0x1F) == 5 || (data[i + 3] & 0x1F) == 1)) {
+                size_t start = (i > 0 && data[i - 1] == 0) ? i - 1 : i;
+                seq_header_.assign(data, data + start);
+                break;
+            }
+    }
+    if (key && !sps) {
+        if (seq_header_.empty()) load_sequence_header();
+        if (!seq_header_.empty()) {
+            withhdr_.assign(seq_header_.begin(), seq_header_.end());
+            withhdr_.insert(withhdr_.end(), data, data + len);
+            data = withhdr_.data();
+            len = withhdr_.size();
+            sps = true;
+        }
+    }
+    if (debug_left_ > 0) {
+        --debug_left_;
+        char hex[64] = {0};
+        for (size_t i = 0; i < 8 && i < n; ++i) std::snprintf(hex + i * 3, 4, "%02x ", p[i]);
+        logf("encoder frame: %lu bytes, key=%d, sps=%d, starts %s", (unsigned long)len, key ? 1 : 0, sps ? 1 : 0, hex);
+        if (key && !sps) logf("encoder: WARNING keyframe without SPS/PPS, the tablet can't start decoding");
+    }
+    out_(data, len, key, ts);
+}
+
 // Pulls every finished frame out of the encoder and hands it to out_.
 bool Encoder::drain_output() {
     for (;;) {
@@ -195,7 +311,7 @@ bool Encoder::drain_output() {
                     got->GetUINT32(MFSampleExtension_CleanPoint, &clean);
                     LONGLONG t = 0;
                     got->GetSampleTime(&t);
-                    out_(p, len, clean != 0, (int64_t)(t / 10));
+                    emit(p, len, clean != 0, (int64_t)(t / 10));
                     cb->Unlock();
                 }
                 cb->Release();

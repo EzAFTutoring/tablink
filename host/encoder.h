@@ -22,6 +22,10 @@ private:
     bool configure();
     bool drain_output();
     bool pump_async_events(bool wait_for_input);
+    void emit(const uint8_t* p, size_t n, bool clean, int64_t ts);
+    void load_sequence_header();
+    std::vector<uint8_t> seq_header_, conv_, withhdr_;
+    int debug_left_ = 4;
 
     IMFTransform* mft_ = nullptr;
     IMFMediaEventGenerator* events_ = nullptr;
