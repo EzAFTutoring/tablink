@@ -321,10 +321,19 @@ public class MainActivity extends Activity {
     private final Runnable statsTick = new Runnable() {
         @Override public void run() {
             VideoPlayer p = player;
-            if (p != null && stats.getVisibility() == View.VISIBLE) {
-                int shown = p.framesShown;
+            if (p != null) {
+                int shown = p.framesShown, got = p.framesReceived;
                 p.framesShown = 0;
-                stats.setText(shown + " fps   dropped " + p.framesDropped + "   " + videoW + "x" + videoH);
+                p.framesReceived = 0;
+                String err = p.lastError;
+                // Errors always show, even with stats turned off.
+                if (err != null && stats.getVisibility() != View.VISIBLE) stats.setVisibility(View.VISIBLE);
+                if (stats.getVisibility() == View.VISIBLE) {
+                    stats.setText(shown + " fps shown, " + got + " received, dropped " + p.framesDropped + "   "
+                            + videoW + "x" + videoH + "   " + p.decoderInfo + (err != null ? "\n" + err : ""));
+                }
+            } else if (stats.getVisibility() == View.VISIBLE) {
+                stats.setText("no video surface yet");
             }
             ui.postDelayed(this, 1000);
         }

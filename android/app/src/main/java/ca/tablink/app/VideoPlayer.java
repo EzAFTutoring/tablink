@@ -23,6 +23,9 @@ final class VideoPlayer {
 
     volatile int framesShown;
     volatile int framesDropped;
+    volatile int framesReceived;
+    volatile String decoderInfo = "no decoder yet";
+    volatile String lastError;
 
     VideoPlayer(Surface surface, KeyRequester keys) {
         this.surface = surface;
@@ -34,21 +37,30 @@ final class VideoPlayer {
         release();
         width = w;
         height = h;
-        try {
-            MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
-            f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-            f.setInteger(MediaFormat.KEY_PRIORITY, 0);  // real-time
-            f.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
-            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h);
-            if (Build.VERSION.SDK_INT >= 33) f.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
-            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            codec.configure(f, surface, null, 0);
-            codec.start();
-        } catch (Exception e) {
-            Log.e(TAG, "decoder setup failed", e);
-            codec = null;
-            return;
+        // Some decoders reject the low-latency options, so try simpler settings if needed.
+        for (int level = 0; level < 3 && codec == null; level++) {
+            MediaCodec c = null;
+            try {
+                MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+                f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(w * h, 1 << 20));
+                if (level <= 1) {
+                    f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                    f.setInteger(MediaFormat.KEY_PRIORITY, 0);  // real-time
+                }
+                if (level == 0) f.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
+                c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                c.configure(f, surface, null, 0);
+                c.start();
+                codec = c;
+                decoderInfo = c.getName() + (level == 0 ? "" : " (fallback " + level + ")");
+                lastError = null;
+            } catch (Exception e) {
+                Log.e(TAG, "decoder setup failed at level " + level, e);
+                lastError = "decoder setup failed: " + e;
+                if (c != null) { try { c.release(); } catch (Exception ignored) { } }
+            }
         }
+        if (codec == null) return;
         running = true;
         waitingForKey = true;
         final MediaCodec c = codec;
@@ -60,7 +72,9 @@ final class VideoPlayer {
 
     /** Called on the network thread for each video message: [1][key][ts:8][annexb...] */
     synchronized void feed(byte[] msg, int len) {
-        if (codec == null || len <= 10) return;
+        if (len <= 10) return;
+        framesReceived++;
+        if (codec == null) return;
         boolean key = msg[1] == 1;
         long tsUs = 0;
         for (int i = 9; i >= 2; i--) tsUs = (tsUs << 8) | (msg[i] & 0xFF);
@@ -87,6 +101,7 @@ final class VideoPlayer {
             waitingForKey = false;
         } catch (Exception e) {
             Log.w(TAG, "decode error, resetting", e);
+            lastError = "decode error: " + e;
             int w = width, h = height;
             release();
             configure(w, h);
