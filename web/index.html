@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="/manifest.json">
+<title>TabLink</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    overscroll-behavior: none; font-family: system-ui, sans-serif; color: #ddd; }
+  #screen { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: contain; touch-action: none; }
+  #cursor { position: fixed; width: 20px; height: 20px; pointer-events: none; display: none; z-index: 2;
+    transform: translate(-1px, -1px); }
+  #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; background: rgba(0,0,0,.85); z-index: 3; text-align: center; padding: 24px; }
+  #overlay h1 { margin: 0; font-size: 28px; font-weight: 600; color: #fff; }
+  #overlay p { margin: 0; max-width: 520px; line-height: 1.45; }
+  #overlay button { font-size: 18px; padding: 12px 28px; border-radius: 999px; border: 0;
+    background: #3d7cff; color: #fff; }
+  #stats { position: fixed; left: 8px; top: 8px; font: 12px ui-monospace, monospace; color: #8f8;
+    background: rgba(0,0,0,.6); padding: 4px 8px; border-radius: 6px; z-index: 2; display: none; white-space: pre; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<svg id="cursor" viewBox="0 0 20 20"><path d="M1 1 L1 16 L5 12 L8 19 L11 18 L8 11 L14 11 Z"
+  fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>
+<div id="stats"></div>
+<div id="overlay">
+  <h1>TabLink</h1>
+  <p id="status">Connecting to your PC…</p>
+  <button id="start">Start</button>
+  <p style="font-size:13px;opacity:.7">Tip: Chrome menu → "Add to Home screen" opens TabLink full screen next time.</p>
+</div>
+<script>
+"use strict";
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const overlay = document.getElementById('overlay');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const cursorEl = document.getElementById('cursor');
+const statsEl = document.getElementById('stats');
+const showStats = new URLSearchParams(location.search).has('stats');
+if (showStats) statsEl.style.display = 'block';
+
+let ws = null, decoder = null, config = null, waitingForKey = true, started = false;
+let framesShown = 0, framesDropped = 0, lastStatsT = performance.now(), bytesIn = 0;
+
+function setStatus(t) { statusEl.textContent = t; }
+
+if (!('VideoDecoder' in window)) {
+  setStatus(window.isSecureContext
+    ? 'This browser cannot decode video (WebCodecs missing). Please use Chrome.'
+    : 'Open this page through USB at http://localhost:47600 (Wi-Fi needs the Chrome setting described in the README).');
+}
+
+// ---------------------------------------------------------------- video
+
+function requestKey() { if (ws && ws.readyState === 1) ws.send('{"t":"key"}'); }
+
+function makeDecoder() {
+  if (decoder) { try { decoder.close(); } catch (e) {} }
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0);
+      frame.close();
+      framesShown++;
+    },
+    error: (e) => {
+      console.warn('decoder error', e);
+      waitingForKey = true;
+      setTimeout(() => { if (config) configure(config); requestKey(); }, 100);
+    },
+  });
+}
+
+async function configure(cfg) {
+  config = cfg;
+  const vc = { codec: cfg.codec, codedWidth: cfg.w, codedHeight: cfg.h, optimizeForLatency: true,
+               hardwareAcceleration: 'prefer-hardware' };
+  try {
+    const s = await VideoDecoder.isConfigSupported(vc);
+    if (!s.supported) { delete vc.hardwareAcceleration; }
+  } catch (e) { delete vc.hardwareAcceleration; }
+  makeDecoder();
+  decoder.configure(vc);
+  waitingForKey = true;
+  requestKey();
+}
+
+function onVideo(buf) {
+  const v = new DataView(buf);
+  const key = v.getUint8(1) === 1;
+  const ts = Number(v.getBigInt64(2, true));
+  bytesIn += buf.byteLength;
+  if (!decoder || decoder.state !== 'configured') return;
+  if (waitingForKey && !key) return;
+  // If the decoder is backed up, skip ahead to the next keyframe instead of lagging.
+  if (decoder.decodeQueueSize > 2 && !key) {
+    framesDropped++; waitingForKey = true; requestKey(); return;
+  }
+  waitingForKey = false;
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: new Uint8Array(buf, 10) }));
+}
+
+// ---------------------------------------------------------------- connection
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    setStatus(started ? 'Connected' : 'Connected. Tap Start.');
+    if (started) overlay.style.display = 'none';
+    ws.send(JSON.stringify({ t: 'hello', w: Math.round(screen.width * devicePixelRatio),
+                             h: Math.round(screen.height * devicePixelRatio) }));
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      const m = JSON.parse(ev.data);
+      if (m.t === 'config') configure(m);
+      else if (m.t === 'cursor') moveCursor(m);
+      return;
+    }
+    if (new Uint8Array(ev.data, 0, 1)[0] === 1) onVideo(ev.data);
+  };
+  ws.onclose = () => {
+    overlay.style.display = 'flex';
+    setStatus('Not connected. Is TabLink running on your PC? Retrying…');
+    waitingForKey = true;
+    setTimeout(connect, 1000);
+  };
+}
+
+startBtn.onclick = async () => {
+  started = true;
+  overlay.style.display = 'none';
+  try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) {}
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+  requestKey();
+};
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible') {
+    try { await navigator.wakeLock.request('screen'); } catch (e) {}
+    waitingForKey = true; requestKey();
+  }
+});
+
+// ---------------------------------------------------------------- picture geometry
+
+// Where the video actually sits on screen (it is letterboxed with object-fit: contain).
+function videoRect() {
+  const r = canvas.getBoundingClientRect();
+  const vw = canvas.width || 16, vh = canvas.height || 9;
+  const scale = Math.min(r.width / vw, r.height / vh);
+  const w = vw * scale, h = vh * scale;
+  return { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h };
+}
+
+let cursorHidden = false;
+function moveCursor(m) {
+  if (!m.v || cursorHidden) { cursorEl.style.display = 'none'; return; }
+  const r = videoRect();
+  cursorEl.style.left = (r.x + m.x * r.w) + 'px';
+  cursorEl.style.top = (r.y + m.y * r.h) + 'px';
+  cursorEl.style.display = 'block';
+}
+
+// ---------------------------------------------------------------- input
+
+const POINTER = { mouse: 0, touch: 1, pen: 2 };
+const ACT = { down: 0, move: 1, up: 2, leave: 3 };
+let outBuf = [];
+let penNear = false, penLastSeen = 0;
+const activeTouches = new Set();
+
+function pack(e, action) {
+  const r = videoRect();
+  const b = new ArrayBuffer(32), v = new DataView(b);
+  let buttons = e.buttons & 0x27;
+  if (e.pointerType === 'pen' && (action === ACT.down || action === ACT.move) && e.pressure > 0) buttons |= 1;
+  v.setUint8(0, 10);
+  v.setUint8(1, POINTER[e.pointerType] ?? 0);
+  v.setUint8(2, action);
+  v.setUint8(3, buttons);
+  v.setUint32(4, e.pointerId >>> 0, true);
+  v.setFloat32(8, (e.clientX - r.x) / r.w, true);
+  v.setFloat32(12, (e.clientY - r.y) / r.h, true);
+  v.setFloat32(16, e.pointerType === 'mouse' ? 0.5 : e.pressure, true);
+  v.setFloat32(20, e.tiltX || 0, true);
+  v.setFloat32(24, e.tiltY || 0, true);
+  v.setFloat32(28, e.twist || 0, true);
+  outBuf.push(new Uint8Array(b));
+}
+
+function flush() {
+  if (!outBuf.length || !ws || ws.readyState !== 1) { outBuf = []; return; }
+  const all = new Uint8Array(outBuf.length * 32);
+  outBuf.forEach((u, i) => all.set(u, i * 32));
+  outBuf = [];
+  ws.send(all);
+}
+
+// Palm rejection: while the S Pen is near the screen, ignore fingers.
+function palmBlocked(e) {
+  return e.pointerType === 'touch' && (penNear || performance.now() - penLastSeen < 400);
+}
+
+function cancelTouches() {
+  for (const id of activeTouches) {
+    pack({ pointerType: 'touch', pointerId: id, buttons: 0, clientX: 0, clientY: 0, pressure: 0 }, ACT.leave);
+  }
+  activeTouches.clear();
+}
+
+function onPointer(action) {
+  return (e) => {
+    e.preventDefault();
+    if (!started) return;
+    if (e.pointerType === 'pen') {
+      penLastSeen = performance.now();
+      if (!penNear) { penNear = true; cancelTouches(); }
+      if (action === ACT.leave) penNear = false;
+      cursorHidden = true; cursorEl.style.display = 'none';
+    } else if (e.pointerType === 'mouse') {
+      cursorHidden = false;
+    }
+    if (palmBlocked(e)) return;
+    if (e.pointerType === 'touch') {
+      if (action === ACT.down) activeTouches.add(e.pointerId);
+      else if (!activeTouches.has(e.pointerId)) return;
+      if (action === ACT.up || action === ACT.leave) activeTouches.delete(e.pointerId);
+    }
+    if (action === ACT.down) { try { canvas.setPointerCapture(e.pointerId); } catch (x) {} }
+    if (action === ACT.move && e.getCoalescedEvents) {
+      const list = e.getCoalescedEvents();
+      if (list.length) { for (const c of list) pack(c, action); flush(); return; }
+    }
+    pack(e, action);
+    flush();
+  };
+}
+
+canvas.addEventListener('pointerdown', onPointer(ACT.down));
+canvas.addEventListener('pointermove', onPointer(ACT.move));
+canvas.addEventListener('pointerup', onPointer(ACT.up));
+canvas.addEventListener('pointercancel', onPointer(ACT.leave));
+canvas.addEventListener('pointerleave', (e) => { if (e.pointerType === 'pen') onPointer(ACT.leave)(e); });
+for (const ev of ['contextmenu', 'touchstart', 'touchmove', 'gesturestart', 'dblclick'])
+  document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+
+// ---------------------------------------------------------------- stats
+
+setInterval(() => {
+  if (!showStats) return;
+  const now = performance.now(), secs = (now - lastStatsT) / 1000;
+  statsEl.textContent = `${(framesShown / secs).toFixed(0)} fps  ${(bytesIn * 8 / secs / 1e6).toFixed(1)} Mbps` +
+    `  queue ${decoder ? decoder.decodeQueueSize : '-'}  dropped ${framesDropped}` +
+    (config ? `\n${config.w}x${config.h} ${config.codec}` : '');
+  framesShown = 0; bytesIn = 0; lastStatsT = now;
+}, 1000);
+
+connect();
+</script>
+</body>
+</html>
