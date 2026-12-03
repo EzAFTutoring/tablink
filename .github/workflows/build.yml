@@ -1,0 +1,39 @@
+name: Build TabLink
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build APK
+        run: gradle -p android assembleRelease --no-daemon --stacktrace
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk TabLink.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TabLink-android
+          path: TabLink.apk
+
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: pip install ziglang
+      - name: Build tablink.exe (ARM64 and x64)
+        run: sh tools/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TabLink-windows
+          path: dist/*.exe
