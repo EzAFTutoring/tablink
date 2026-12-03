@@ -85,17 +85,19 @@ public class MainActivity extends Activity {
             out[0] = (x - surface.getLeft()) / Math.max(1f, surface.getWidth());
             out[1] = (y - surface.getTop()) / Math.max(1f, surface.getHeight());
         }, ui);
-        input.onPenSeen = () -> cursor.hideForPen();
+        input.onPenGone = () -> cursor.penGone();
 
         // Events are read on the full-screen root so letterbox areas still track the pen.
         root.setOnTouchListener((v, e) -> {
             if (menu.getVisibility() == View.VISIBLE) return false;
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) v.requestUnbufferedDispatch(e);
+            trackPen(e);
             input.onTouch(e);
             return true;
         });
         root.setOnHoverListener((v, e) -> {
             if (menu.getVisibility() == View.VISIBLE) return false;
+            trackPen(e);
             input.onHover(e);
             return true;
         });
@@ -294,6 +296,17 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
+    /** Draws the cursor under the pen locally so it follows with no network delay. */
+    private void trackPen(MotionEvent e) {
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            int tt = e.getToolType(i);
+            if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
+                cursor.penAt(e.getX(i), e.getY(i));
+                return;
+            }
+        }
+    }
+
     // ------------------------------------------------------------ layout
 
     /** Sizes the video to fit the screen without stretching. */
@@ -370,7 +383,7 @@ public class MainActivity extends Activity {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path arrow = new Path();
-        private float x, y;
+        private float x, y, px, py;
         private boolean visible, penMode;
 
         CursorView(android.content.Context c) {
@@ -393,15 +406,17 @@ public class MainActivity extends Activity {
 
         void move(float nx, float ny, boolean v) {
             x = nx; y = ny; visible = v;
-            invalidate();
+            if (!penMode) invalidate();
         }
 
-        void hideForPen() { penMode = true; invalidate(); }
+        void penAt(float nx, float ny) { penMode = true; px = nx; py = ny; invalidate(); }
+
+        void penGone() { penMode = false; invalidate(); }
 
         @Override protected void onDraw(Canvas c) {
-            if (!visible || penMode) return;
+            if (!penMode && !visible) return;
             c.save();
-            c.translate(x, y);
+            if (penMode) c.translate(px, py); else c.translate(x, y);
             c.drawPath(arrow, fill);
             c.drawPath(arrow, stroke);
             c.restore();

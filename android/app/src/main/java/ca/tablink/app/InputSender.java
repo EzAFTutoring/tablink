@@ -37,7 +37,7 @@ final class InputSender {
     private float lastPenX, lastPenY;
 
     /** Called when the pen comes near (true) or leaves (false), to hide the PC cursor overlay. */
-    Runnable onPenSeen;
+    Runnable onPenGone;
 
     InputSender(Geometry g, Handler uiHandler) {
         geometry = g;
@@ -146,7 +146,6 @@ final class InputSender {
         if (!penNear) {
             penNear = true;
             cancelTouches();
-            if (onPenSeen != null) onPenSeen.run();
         }
     }
 
@@ -157,6 +156,7 @@ final class InputSender {
 
     private void sendPenLeave() {
         penNear = false;
+        if (onPenGone != null) onPenGone.run();
         put(PTR_PEN, ACT_LEAVE, 0, 0, lastPenX, lastPenY, 0, 0, 0, 0);
         flush();
     }
